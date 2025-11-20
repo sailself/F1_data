@@ -1,0 +1,6 @@
+.env
+.fastf1-cache
+.pytest_cache
+.venv
+__pycache__
+data/*

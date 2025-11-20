@@ -1,0 +1,32 @@
+    <!-- Tab: Head-to-Head -->
+    <div id="head-to-head" class="tab-content">
+      <div class="controls">
+        <div>
+          <label for="h2h-session">Session</label>
+          <select id="h2h-session">
+            <option>Loading...</option>
+          </select>
+        </div>
+        <div>
+          <label for="driver1">Driver 1</label>
+          <select id="driver1">
+            <option value="">Select Driver</option>
+          </select>
+        </div>
+        <div>
+          <label for="driver2">Driver 2</label>
+          <select id="driver2">
+            <option value="">Select Driver</option>
+          </select>
+        </div>
+        <div style="display:flex; align-items:flex-end;">
+          <button id="compareBtn" style="width:100%;">Compare</button>
+        </div>
+      </div>
+
+      <div id="h2h-content" class="grid" style="grid-template-columns: 1fr 1fr;">
+        <div class="empty-state" style="grid-column: span 2;">
+          Select a session and two drivers to compare.
+        </div>
+      </div>
+    </div>

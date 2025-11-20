@@ -1,0 +1,14 @@
+    <!-- Tab: Season Analytics -->
+    <div id="season" class="tab-content">
+      <div class="controls">
+        <div style="display:flex; align-items:flex-end; width:100%;">
+          <button id="loadSeasonBtn" style="width:100%;">Load Season Analysis</button>
+        </div>
+      </div>
+
+      <div id="season-content" class="grid" style="grid-template-columns: 1fr 1fr;">
+        <div class="empty-state" style="grid-column: span 2;">
+          Click "Load Season Analysis" to view championship trends.
+        </div>
+      </div>
+    </div>

@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>F1 Insights Dashboard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+
+<body>
+  <div class="container">
+    <header>
+      <h1>F1 <span>Insights</span></h1>
+      <div style="display:flex; align-items:center; gap:16px;">
+        <div class="muted">Real-time trends & performance analysis</div>
+        <button id="syncBtn" style="padding:6px 12px; font-size:12px;">Sync Data</button>
+      </div>
+    </header>
+
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="trends">Social Trends</button>
+      <button class="tab-btn" data-tab="analysis">Performance Analysis</button>
+      <button class="tab-btn" data-tab="head-to-head">Head-to-Head</button>
+      <button class="tab-btn" data-tab="season">Season Analytics</button>
+    </div>
+
+    <!-- Tab: Social Trends -->
+    <div id="trends" class="tab-content active">
+      <div class="controls">
+        <div>
+          <label for="subs">Subreddits</label>
+          <input id="subs" placeholder="formula1,F1Technical" />
+        </div>
+        <div>
+          <label for="timerange">Time Range</label>
+          <select id="timerange"></select>
+        </div>
+        <div>
+          <label for="filterType">Filter Type</label>
+          <select id="filterType">
+            <option value="">(None)</option>
+            <option value="driver">Driver</option>
+            <option value="team">Team</option>
+          </select>
+        </div>
+        <div>
+          <label for="filterName">Filter Name</label>
+          <input id="filterName" placeholder="e.g. Verstappen" />
+        </div>
+        <div style="display:flex; align-items:flex-end;">
+          <button id="refresh" style="width:100%;">Refresh Trends</button>
+        </div>
+      </div>
+
+      <div class="grid">
+        <!-- Detected Entities (Left) -->
+        <div class="card">
+          <h2>Detected Entities</h2>
+          <div id="entities"></div>
+        </div>
+
+        <!-- Top Discussions (Middle) -->
+        <div class="card" style="grid-column: span 2;">
+          <h2>Top Discussions</h2>
+          <div id="posts"></div>
+        </div>
+
+        <!-- Trending Topics -->
+        <div class="card">
+          <h2>Trending Topics</h2>
+          <div id="topic"></div>
+        </div>
+
+        <!-- Related News -->
+        <div class="card">
+          <h2>Related News</h2>
+          <div id="news"></div>
+        </div>
+
+        <!-- Driver Standings -->
+        <div class="card">
+          <h2>Driver Standings</h2>
+          <div id="standings"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab: Performance Analysis -->
+    <div id="analysis" class="tab-content">
+      <div class="controls">
+        <div style="grid-column: 1 / -1;">
+          <label for="sessionSelect">Select Session</label>
+          <select id="sessionSelect">
+            <option>Loading sessions...</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="analysis-content">
+        <div class="empty-state">
+          Select a session to view analysis.
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab: Head-to-Head -->
+    <div id="head-to-head" class="tab-content">
+      <div class="controls">
+        <div>
+          <label for="h2h-session">Session</label>
+          <select id="h2h-session">
+            <option>Loading...</option>
+          </select>
+        </div>
+        <div>
+          <label for="driver1">Driver 1</label>
+          <select id="driver1">
+            <option value="">Select Driver</option>
+          </select>
+        </div>
+        <div>
+          <label for="driver2">Driver 2</label>
+          <select id="driver2">
+            <option value="">Select Driver</option>
+          </select>
+        </div>
+        <div style="display:flex; align-items:flex-end;">
+          <button id="compareBtn" style="width:100%;">Compare</button>
+        </div>
+      </div>
+
+      <div id="h2h-content" class="grid" style="grid-template-columns: 1fr 1fr;">
+        <div class="empty-state" style="grid-column: span 2;">
+          Select a session and two drivers to compare.
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab: Season Analytics -->
+    <div id="season" class="tab-content">
+      <div class="controls">
+        <div style="display:flex; align-items:flex-end; width:100%;">
+          <button id="loadSeasonBtn" style="width:100%;">Load Season Analysis</button>
+        </div>
+      </div>
+
+      <div id="season-content" class="grid" style="grid-template-columns: 1fr 1fr;">
+        <div class="empty-state" style="grid-column: span 2;">
+          Click "Load Season Analysis" to view championship trends.
+        </div>
+      </div>
+    </div>
+
+  </div>
+
+  <!-- Lightbox -->
+  <div id="lightbox" class="lightbox">
+    <span class="lightbox-close">&times;</span>
+    <img class="lightbox-content" id="lightbox-img">
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+
+</html>
