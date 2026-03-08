@@ -23,6 +23,14 @@ import fastf1.core
 import numpy as np
 import pandas as pd
 
+# Import database manager
+try:
+    import db_manager
+    DB_AVAILABLE = True
+except ImportError:
+    DB_AVAILABLE = False
+    logging.warning("db_manager.py not found. Database storage disabled.")
+
 
 SESSION_ALIASES = {
     "race": "Race",
@@ -102,6 +110,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Export the full season schedule for the provided year.",
     )
+    parser.add_argument(
+        "--store-db",
+        action="store_true",
+        help="Store data in SQLite database.",
+    )
     return parser.parse_args()
 
 
@@ -115,7 +128,13 @@ def enable_cache(cache_dir: Path) -> None:
     fastf1.Cache.enable_cache(str(cache_dir))
 
 
-def get_session(year: int, event: Optional[str], round_number: Optional[int], session_name: str):
+def get_session(
+    year: int,
+    event: Optional[str],
+    round_number: Optional[int],
+    session_name: str,
+    load_telemetry: bool = True,
+):
     normalized = normalize_session_name(session_name)
     identifier = event if event else round_number
     logging.info(
@@ -125,7 +144,7 @@ def get_session(year: int, event: Optional[str], round_number: Optional[int], se
         normalized,
     )
     session = fastf1.get_session(year, identifier, normalized)
-    session.load(telemetry=True, weather=True, messages=True)
+    session.load(telemetry=load_telemetry, weather=True, messages=True)
     return session
 
 
@@ -301,6 +320,8 @@ def export_session_metadata(
     output_dir: Path,
     default_year: Optional[int] = None,
     default_round: Optional[int] = None,
+    store_db: bool = False,
+    session_label: str = "",
 ) -> None:
     event_data = event_to_dict(session.event)
     championship_year = resolve_session_year(session, fallback=default_year)
@@ -328,15 +349,53 @@ def export_session_metadata(
     info_path.write_text(json.dumps(metadata, indent=2, default=safe_json_default))
     logging.info("Saved %s", info_path)
 
+    if store_db and DB_AVAILABLE:
+        # Prepare session data for DB
+        official_name = (
+            event_get(session.event, "OfficialEventName")
+            or event_get(session.event, "OfficialName")
+            or session_info.get("Meeting", {}).get("OfficialName")
+        )
+        circuit_name = session_info.get("Meeting", {}).get("Circuit", {}).get("ShortName")
 
-def export_results(session: fastf1.core.Session, output_dir: Path) -> None:
+        db_session_data = {
+            'session_id': session_label,
+            'year': championship_year,
+            'round': round_number,
+            'event': event_get(session.event, "EventName"),
+            'session_type': session.name,
+            'date': str(session.date),
+            'circuit': circuit_name or event_get(session.event, "Location"),
+            'country': event_get(session.event, "Country"),
+            'location': event_get(session.event, "Location"),
+            'official_name': official_name,
+            'tla': session_info.get("Meeting", {}).get("Country", {}).get("Code"),
+        }
+        db_manager.insert_session_metadata(db_session_data)
+        
+        # Prepare drivers data
+        drivers_list = []
+        for driver in session.drivers:
+            d_info = session.get_driver(driver)
+            drivers_list.append(d_info)
+        if drivers_list:
+            drivers_df = pd.DataFrame(drivers_list)
+            db_manager.insert_drivers(drivers_df)
+
+
+def export_results(session: fastf1.core.Session, output_dir: Path, store_db: bool = False, session_label: str = "") -> None:
     if getattr(session, "results", None) is None:
         logging.warning("Session results not available.")
         return
-    write_dataframe(session.results.reset_index(drop=True), output_dir / "session_results")
+    
+    results_df = session.results.reset_index(drop=True)
+    write_dataframe(results_df, output_dir / "session_results")
+    
+    if store_db and DB_AVAILABLE:
+        db_manager.insert_results(results_df, session_label)
 
 
-def export_laps(session: fastf1.core.Session, output_dir: Path) -> None:
+def export_laps(session: fastf1.core.Session, output_dir: Path, store_db: bool = False, session_label: str = "") -> None:
     laps = session.laps
     if laps is None or laps.empty:
         logging.warning("No lap data available.")
@@ -344,6 +403,9 @@ def export_laps(session: fastf1.core.Session, output_dir: Path) -> None:
 
     laps = laps.reset_index(drop=True)
     write_dataframe(laps, output_dir / "laps")
+    
+    if store_db and DB_AVAILABLE:
+        db_manager.insert_laps(laps, session_label)
 
     timing_data = getattr(session, "timing_data", None)
     if timing_data is not None and not timing_data.empty:
@@ -365,12 +427,17 @@ def export_laps(session: fastf1.core.Session, output_dir: Path) -> None:
         write_dataframe(track_status.reset_index(drop=True), output_dir / "track_status")
 
 
-def export_weather(session: fastf1.core.Session, output_dir: Path) -> None:
+def export_weather(session: fastf1.core.Session, output_dir: Path, store_db: bool = False, session_label: str = "") -> None:
     weather = getattr(session, "weather_data", None)
     if weather is None or weather.empty:
         logging.warning("No weather data available.")
         return
-    write_dataframe(weather.reset_index(drop=True), output_dir / "weather")
+    
+    weather_df = weather.reset_index(drop=True)
+    write_dataframe(weather_df, output_dir / "weather")
+    
+    if store_db and DB_AVAILABLE:
+        db_manager.insert_weather(weather_df, session_label)
 
 
 def export_messages(session: fastf1.core.Session, output_dir: Path) -> None:
@@ -385,6 +452,8 @@ def export_driver_telemetry(
     session: fastf1.core.Session,
     output_dir: Path,
     drivers: Optional[Iterable[str]] = None,
+    store_db: bool = False,
+    session_label: str = ""
 ) -> None:
     if drivers:
         requested = {d.upper() for d in drivers}
@@ -406,6 +475,17 @@ def export_driver_telemetry(
         try:
             car_data = driver_laps.get_car_data().add_distance()
             write_dataframe(car_data.reset_index(drop=True), telemetry_dir / f"{code}_car_data")
+            
+            # Store telemetry in DB for fastest lap only
+            if store_db and DB_AVAILABLE:
+                fastest_lap = driver_laps.pick_fastest()
+                if fastest_lap is not None and not pd.isna(fastest_lap['LapNumber']):
+                    try:
+                        fl_car_data = fastest_lap.get_car_data().add_distance()
+                        db_manager.insert_telemetry(fl_car_data, session_label, code, int(fastest_lap['LapNumber']))
+                    except Exception as e:
+                        logging.warning(f"Failed to insert telemetry for {code}: {e}")
+
         except Exception as exc:  # pylint: disable=broad-except
             logging.warning("Car telemetry unavailable for %s (%s)", code, exc)
 
@@ -432,7 +512,7 @@ def prepare_output_dir(
     session: fastf1.core.Session,
     default_year: Optional[int] = None,
     default_round: Optional[int] = None,
-) -> Path:
+) -> tuple[Path, str]:
     year = resolve_session_year(session, fallback=default_year)
     event_name = (
         event_get(session.event, "EventName")
@@ -455,7 +535,7 @@ def prepare_output_dir(
     session_label = sanitize("_".join(part for part in parts if part))
     target = base_dir / session_label
     target.mkdir(parents=True, exist_ok=True)
-    return target
+    return target, session_label
 
 
 def fetch_session(
@@ -468,15 +548,26 @@ def fetch_session(
     skip_telemetry: bool = False,
     include_schedule: bool = False,
     drivers: Optional[Iterable[str]] = None,
+    store_db: bool = False,
 ) -> Path:
     """
     Programmatic entry point to fetch session data.
     Returns the path to the session output directory.
     """
     enable_cache(cache_dir.expanduser())
-    session = get_session(year, event, round_number, session_type)
+    
+    if store_db and DB_AVAILABLE:
+        db_manager.initialize_database()
 
-    out_path = prepare_output_dir(
+    session = get_session(
+        year,
+        event,
+        round_number,
+        session_type,
+        load_telemetry=not skip_telemetry,
+    )
+
+    out_path, session_label = prepare_output_dir(
         output_dir.expanduser(),
         session,
         default_year=year,
@@ -489,14 +580,16 @@ def fetch_session(
         out_path,
         default_year=year,
         default_round=round_number,
+        store_db=store_db,
+        session_label=session_label,
     )
-    export_results(session, out_path)
-    export_laps(session, out_path)
-    export_weather(session, out_path)
+    export_results(session, out_path, store_db=store_db, session_label=session_label)
+    export_laps(session, out_path, store_db=store_db, session_label=session_label)
+    export_weather(session, out_path, store_db=store_db, session_label=session_label)
     export_messages(session, out_path)
 
     if not skip_telemetry:
-        export_driver_telemetry(session, out_path, drivers)
+        export_driver_telemetry(session, out_path, drivers, store_db=store_db, session_label=session_label)
     else:
         logging.info("Per-driver telemetry export skipped by request.")
 
@@ -524,6 +617,7 @@ def main() -> None:
         skip_telemetry=args.skip_telemetry,
         include_schedule=args.include_schedule,
         drivers=args.drivers,
+        store_db=args.store_db,
     )
 
 

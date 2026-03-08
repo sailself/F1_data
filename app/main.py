@@ -22,16 +22,24 @@ USER_AGENT = "F1TrendsApp/1.1 (by u/example)"
 app = FastAPI(title=APP_TITLE)
 
 
-static_dir = os.path.join(os.path.dirname(__file__), "static")
+static_dir = Path(__file__).resolve().parent / "static"
 os.makedirs(static_dir, exist_ok=True)
-app.mount("/static", StaticFiles(directory=static_dir), name="static")
+app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
 # Mount the data directory to serve generated images/CSVs
 # In a real production app, you might want to use a signed URL or specific endpoint
 # to avoid exposing everything, but for this local dashboard, this is efficient.
-data_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
-if os.path.exists(data_dir):
-    app.mount("/data", StaticFiles(directory=data_dir), name="data")
+data_dir = Path(__file__).resolve().parent.parent / "data"
+if data_dir.exists():
+    app.mount("/data", StaticFiles(directory=str(data_dir)), name="data")
+
+
+def _is_session_export_dir(path: Path) -> bool:
+    return (
+        path.is_dir()
+        and (path / "session_info.json").exists()
+        and ((path / "laps.csv").exists() or (path / "laps.parquet").exists())
+    )
 
 
 from fastapi import BackgroundTasks
@@ -41,8 +49,11 @@ import sys
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 try:
     from fetch_f1_data import fetch_session
+    import db_manager
+    DB_AVAILABLE = True
     import subprocess
 except ImportError:
+    DB_AVAILABLE = False
     pass
 
 @app.post("/api/f1/sync")
@@ -62,10 +73,10 @@ def run_sync_process():
     from datetime import datetime
     
     # Enable cache
-    cache_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".fastf1-cache")
-    if not os.path.exists(cache_dir):
-        os.makedirs(cache_dir)
-    fastf1.Cache.enable_cache(cache_dir)
+    cache_dir = Path(__file__).resolve().parent.parent / ".fastf1-cache"
+    if not cache_dir.exists():
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    fastf1.Cache.enable_cache(str(cache_dir))
     
     now = datetime.now()
     year = now.year
@@ -86,18 +97,19 @@ def run_sync_process():
         print(f"Syncing: {year} Round {round_num} - {event_name}")
         
         # Fetch
-        output_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
+        output_dir = data_dir
         
         session_dir = fetch_session(
             year=year,
             round_number=round_num,
             session_type="Race",
-            output_dir=Path(output_dir),
-            cache_dir=Path(cache_dir)
+            output_dir=output_dir,
+            cache_dir=cache_dir,
+            store_db=True # Enable DB storage
         )
         
-        # Analyze
-        analyze_script = os.path.join(os.path.dirname(os.path.dirname(__file__)), "analyze_f1_data.py")
+        # Analyze (still generate images for now as fallback)
+        analyze_script = Path(__file__).resolve().parent.parent / "analyze_f1_data.py"
         subprocess.run([sys.executable, analyze_script, "--session-dir", str(session_dir)], check=True)
         
     except Exception as e:
@@ -107,16 +119,11 @@ def run_sync_process():
 @app.get("/api/f1/sessions")
 async def list_sessions():
     """List all analyzed sessions found in the data directory."""
-    if not os.path.exists(data_dir):
+    if not data_dir.exists():
         return []
-    
-    sessions = []
-    for entry in os.scandir(data_dir):
-        if entry.is_dir() and not entry.name.startswith('.'):
-            # Check if it looks like a session dir (has analysis folder or basic files)
-            # We'll just list all non-hidden dirs for now
-            sessions.append(entry.name)
-    
+
+    sessions = [entry.name for entry in data_dir.iterdir() if _is_session_export_dir(entry)]
+
     # Sort most recent first (assuming naming convention year_...)
     sessions.sort(reverse=True)
     return sessions
@@ -240,8 +247,8 @@ async def fetch_driver_standings(client: httpx.AsyncClient) -> Dict[str, Any]:
 
 @app.get("/", response_class=HTMLResponse)
 async def index_page() -> HTMLResponse:
-    index_path = os.path.join(static_dir, "index.html")
-    if not os.path.exists(index_path):
+    index_path = static_dir / "index.html"
+    if not index_path.exists():
         return HTMLResponse("<h1>F1 Reddit Trends</h1>")
     with open(index_path, "r", encoding="utf-8") as f:
         return HTMLResponse(f.read())
@@ -256,6 +263,15 @@ async def reddit_top_topic(subs: str | None = None, t: str = "week", limit: int 
     if not posts:
         raise HTTPException(502, "Failed to fetch Reddit posts")
 
+    # Optional filtering of posts by entity
+    if filter_type and filter_name:
+        fn = filter_name.lower()
+        def matches(post: Dict[str, Any]) -> bool:
+            title = post.get("data", {}).get("title", "").lower()
+            selftext = post.get("data", {}).get("selftext", "").lower()
+            return fn in title or fn in selftext
+        posts = [p for p in posts if matches(p)]
+
     keywords = _extract_keywords(posts, top_n=5)
 
     # Rule-based entity extraction
@@ -265,15 +281,6 @@ async def reddit_top_topic(subs: str | None = None, t: str = "week", limit: int 
     ]).lower()
     drivers = sorted({name for name in DRIVER_NAMES if name.lower() in text_joined})
     teams = sorted({name for name in TEAM_NAMES if name.lower() in text_joined})
-
-    # Optional filtering of posts by entity
-    if filter_type and filter_name:
-        fn = filter_name.lower()
-        def matches(post: Dict[str, Any]) -> bool:
-            title = post.get("data", {}).get("title", "").lower()
-            selftext = post.get("data", {}).get("selftext", "").lower()
-            return fn in title or fn in selftext
-        posts = [p for p in posts if matches(p)]
 
     sample = [
         {
@@ -329,19 +336,19 @@ async def metadata() -> Dict[str, Any]:
 @app.get("/api/f1/drivers/{session_id}")
 async def list_session_drivers(session_id: str):
     """List drivers available in a specific session."""
-    session_dir = os.path.join(data_dir, session_id)
-    if not os.path.exists(session_dir):
+    session_dir = data_dir / session_id
+    if not session_dir.exists():
         raise HTTPException(404, "Session not found")
     
     # Try to read from laps.csv or parquet to get unique drivers
     # We'll use pandas for quick reading if available, or just scan the file
     import pandas as pd
     
-    laps_path = os.path.join(session_dir, "laps.csv")
-    if not os.path.exists(laps_path):
+    laps_path = session_dir / "laps.csv"
+    if not laps_path.exists():
         # Try parquet
-        laps_path = os.path.join(session_dir, "laps.parquet")
-        if not os.path.exists(laps_path):
+        laps_path = session_dir / "laps.parquet"
+        if not laps_path.exists():
              raise HTTPException(404, "Laps data not found")
         df = pd.read_parquet(laps_path)
     else:
@@ -356,8 +363,8 @@ async def list_session_drivers(session_id: str):
 @app.get("/api/f1/compare/{session_id}/{driver1}/{driver2}")
 async def compare_drivers(session_id: str, driver1: str, driver2: str):
     """Generate comparison charts for two drivers."""
-    session_dir = os.path.join(data_dir, session_id)
-    if not os.path.exists(session_dir):
+    session_dir = data_dir / session_id
+    if not session_dir.exists():
         raise HTTPException(404, "Session not found")
         
     # We'll use a script call similar to sync, but we might want to expose a specific function
@@ -374,25 +381,27 @@ async def compare_drivers(session_id: str, driver1: str, driver2: str):
         if laps is None:
              raise HTTPException(404, "Laps data not found")
              
-        output_dir = os.path.join(session_dir, "analysis")
+        output_dir = session_dir / "analysis"
         os.makedirs(output_dir, exist_ok=True)
         
         # Generate Head-to-Head Chart
         h2h_filename = f"head_to_head_{driver1}_{driver2}.png"
-        h2h_path = os.path.join(output_dir, h2h_filename)
-        plot_head_to_head(laps, driver1, driver2, Path(h2h_path))
+        h2h_path = output_dir / h2h_filename
+        plot_head_to_head(laps, driver1, driver2, h2h_path)
         
         # Generate Telemetry Comparison
         tel_filename = f"telemetry_{driver1}_{driver2}.png"
-        tel_path = os.path.join(output_dir, tel_filename)
-        telemetry_dir = os.path.join(session_dir, "telemetry")
-        plot_telemetry_comparison(Path(telemetry_dir), driver1, driver2, Path(tel_path))
+        tel_path = output_dir / tel_filename
+        telemetry_dir = session_dir / "telemetry"
+        plot_telemetry_comparison(telemetry_dir, driver1, driver2, tel_path)
         
         return {
             "head_to_head_url": f"/data/{session_id}/analysis/{h2h_filename}",
             "telemetry_url": f"/data/{session_id}/analysis/{tel_filename}"
         }
         
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"Comparison failed: {e}")
         raise HTTPException(500, f"Analysis failed: {str(e)}")
@@ -404,8 +413,8 @@ async def season_analysis():
     try:
         from analyze_f1_data import analyze_season
         
-        output_dir = os.path.join(data_dir, "season_analysis")
-        analyze_season(Path(data_dir), Path(output_dir))
+        output_dir = data_dir / "season_analysis"
+        analyze_season(data_dir, output_dir)
         
         return {
             "driver_standings": "/data/season_analysis/season_driver_standings.png",
@@ -416,3 +425,226 @@ async def season_analysis():
     except Exception as e:
         print(f"Season analysis failed: {e}")
         raise HTTPException(500, f"Season analysis failed: {str(e)}")
+
+
+# --- New Database-Backed API Endpoints ---
+
+@app.get("/api/f1/session-data/{session_id}")
+async def get_session_data(session_id: str):
+    """Get raw session metadata."""
+    if not DB_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Database not available")
+    
+    conn = db_manager.get_connection()
+    cursor = conn.cursor()
+    
+    session = cursor.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+    if not session:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Session not found")
+        
+    data = dict(session)
+    conn.close()
+    return data
+
+@app.get("/api/f1/lap-times/{session_id}")
+async def get_lap_times(session_id: str, drivers: str = None):
+    """Get lap times for interactive chart."""
+    if not DB_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Database not available")
+    
+    conn = db_manager.get_connection()
+    cursor = conn.cursor()
+    
+    query = """
+        SELECT l.driver_id, l.lap_number, l.lap_time, l.compound, l.tyre_life, d.team_color, d.broadcast_name
+        FROM laps l
+        JOIN drivers d ON l.driver_id = d.driver_id
+        WHERE l.session_id = ? AND COALESCE(l.deleted, 0) = 0 AND l.lap_time IS NOT NULL
+    """
+    params = [session_id]
+    
+    if drivers:
+        driver_list = drivers.split(',')
+        placeholders = ','.join(['?'] * len(driver_list))
+        query += f" AND l.driver_id IN ({placeholders})"
+        params.extend(driver_list)
+        
+    query += " ORDER BY l.driver_id, l.lap_number"
+    
+    rows = cursor.execute(query, params).fetchall()
+    conn.close()
+    
+    # Group by driver
+    result = {}
+    for row in rows:
+        did = row['driver_id']
+        if did not in result:
+            result[did] = {
+                'name': row['broadcast_name'],
+                'color': row['team_color'],
+                'laps': []
+            }
+        result[did]['laps'].append({
+            'lap': row['lap_number'],
+            'time': row['lap_time'],
+            'compound': row['compound'],
+            'life': row['tyre_life']
+        })
+        
+    return result
+
+@app.get("/api/f1/telemetry/{session_id}/{driver_id}")
+async def get_telemetry(session_id: str, driver_id: str, lap: int = None):
+    """Get telemetry data for a specific lap (defaults to fastest lap)."""
+    if not DB_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Database not available")
+    
+    conn = db_manager.get_connection()
+    cursor = conn.cursor()
+    
+    # If lap not specified, find fastest lap
+    if lap is None:
+        fastest = cursor.execute("""
+            SELECT t.lap_number
+            FROM telemetry t
+            JOIN laps l
+              ON l.session_id = t.session_id
+             AND l.driver_id = t.driver_id
+             AND l.lap_number = t.lap_number
+            WHERE t.session_id = ? AND t.driver_id = ? AND l.lap_time IS NOT NULL
+              AND COALESCE(l.deleted, 0) = 0
+            GROUP BY t.lap_number, l.lap_time
+            ORDER BY l.lap_time ASC, t.lap_number ASC
+            LIMIT 1
+        """, (session_id, driver_id)).fetchone()
+        if fastest:
+            lap = fastest['lap_number']
+        else:
+            conn.close()
+            raise HTTPException(status_code=404, detail="No telemetry found for driver")
+            
+    rows = cursor.execute("""
+        SELECT distance, speed, throttle, brake, n_gear, rpm, drs
+        FROM telemetry
+        WHERE session_id = ? AND driver_id = ? AND lap_number = ?
+        ORDER BY distance
+    """, (session_id, driver_id, lap)).fetchall()
+    
+    conn.close()
+    if not rows:
+        raise HTTPException(status_code=404, detail="Telemetry not found for driver/lap")
+    
+    return {
+        'driver_id': driver_id,
+        'lap': lap,
+        'data': [dict(r) for r in rows]
+    }
+
+@app.get("/api/f1/comparison/{session_id}/{driver1}/{driver2}")
+async def get_comparison_data(session_id: str, driver1: str, driver2: str):
+    """Get comparison data for two drivers (lap times and telemetry)."""
+    # Reuse existing logic but return JSON
+    lap_times = await get_lap_times(session_id, drivers=f"{driver1},{driver2}")
+    
+    # Get telemetry for fastest laps
+    tel1 = await get_telemetry(session_id, driver1)
+    tel2 = await get_telemetry(session_id, driver2)
+    
+    return {
+        'lap_times': lap_times,
+        'telemetry': {
+            driver1: tel1,
+            driver2: tel2
+        }
+    }
+
+@app.get("/api/f1/tyre-usage/{session_id}")
+async def get_tyre_usage(session_id: str):
+    """Get tyre stint data."""
+    if not DB_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Database not available")
+    
+    conn = db_manager.get_connection()
+    cursor = conn.cursor()
+    
+    rows = cursor.execute("""
+        SELECT l.driver_id, d.broadcast_name, l.stint, l.compound, MIN(l.lap_number) as start_lap, MAX(l.lap_number) as end_lap
+        FROM laps l
+        JOIN drivers d ON l.driver_id = d.driver_id
+        WHERE l.session_id = ? AND l.compound IS NOT NULL AND COALESCE(l.deleted, 0) = 0
+        GROUP BY l.driver_id, l.stint, l.compound
+        ORDER BY l.driver_id, l.stint
+    """, (session_id,)).fetchall()
+    
+    conn.close()
+    
+    result = {}
+    for row in rows:
+        did = row['driver_id']
+        if did not in result:
+            result[did] = {
+                'name': row['broadcast_name'],
+                'stints': []
+            }
+        result[did]['stints'].append({
+            'compound': row['compound'],
+            'start': row['start_lap'],
+            'end': row['end_lap']
+        })
+        
+    return result
+
+@app.get("/api/f1/season-standings-data")
+async def get_season_standings_data(year: int = None):
+    """Get season standings progression."""
+    if not DB_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Database not available")
+    
+    conn = db_manager.get_connection()
+    cursor = conn.cursor()
+    
+    # If year not provided, get latest year in DB
+    if year is None:
+        y = cursor.execute("SELECT MAX(year) as y FROM sessions").fetchone()
+        year = y['y'] if y and y['y'] else 2025
+        
+    # Get points for each race
+    rows = cursor.execute("""
+        SELECT r.driver_id, d.broadcast_name, d.team_color, s.round, COALESCE(r.points, 0) as points
+        FROM results r
+        JOIN sessions s ON r.session_id = s.session_id
+        JOIN drivers d ON r.driver_id = d.driver_id
+        WHERE s.year = ? AND s.session_type = 'Race'
+        ORDER BY s.round
+    """, (year,)).fetchall()
+    
+    conn.close()
+    
+    # Calculate cumulative points
+    drivers = {}
+    for row in rows:
+        did = row['driver_id']
+        if did not in drivers:
+            drivers[did] = {
+                'name': row['broadcast_name'],
+                'color': row['team_color'],
+                'rounds': [],
+                'points': []
+            }
+        
+        # Add points (simplified, ideally we'd sum up to this round)
+        # But we are iterating ordered by round, so we can accumulate
+        drivers[did]['rounds'].append(row['round'])
+        drivers[did]['points'].append(row['points'])
+        
+    # Accumulate
+    for did, data in drivers.items():
+        cum_points = []
+        total = 0
+        for p in data['points']:
+            total += p
+            cum_points.append(total)
+        data['cumulative_points'] = cum_points
+        
+    return drivers

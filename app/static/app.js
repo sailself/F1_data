@@ -21,9 +21,6 @@ const elements = {
   newsEl: document.getElementById('news'),
   standingsEl: document.getElementById('standings'),
   analysisContent: document.getElementById('analysis-content'),
-  lightbox: document.getElementById('lightbox'),
-  lightboxImg: document.getElementById('lightbox-img'),
-  lightboxClose: document.querySelector('.lightbox-close'),
   // Head-to-Head
   h2hSession: document.getElementById('h2h-session'),
   driver1: document.getElementById('driver1'),
@@ -38,7 +35,6 @@ const elements = {
 // Initialization
 async function init() {
   setupTabs();
-  setupLightbox();
   await loadMetadata();
   await loadSessions();
 
@@ -96,52 +92,11 @@ function setupTabs() {
       tab.classList.add('active');
       const targetId = tab.dataset.tab;
       document.getElementById(targetId).classList.add('active');
+
+      // Resize charts if needed when tab becomes visible
+      window.dispatchEvent(new Event('resize'));
     });
   });
-}
-
-function setupLightbox() {
-  // Close on click X
-  elements.lightboxClose.addEventListener('click', closeLightbox);
-
-  // Close on click outside
-  elements.lightbox.addEventListener('click', (e) => {
-    if (e.target === elements.lightbox) {
-      closeLightbox();
-    }
-  });
-
-  // Close on Escape
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && elements.lightbox.classList.contains('active')) {
-      closeLightbox();
-    }
-  });
-
-  // Event delegation for dynamic images
-  elements.analysisContent.addEventListener('click', handleImageClick);
-  elements.h2hContent.addEventListener('click', handleImageClick);
-  elements.seasonContent.addEventListener('click', handleImageClick);
-}
-
-function handleImageClick(e) {
-  if (e.target.tagName === 'IMG' && e.target.closest('.chart-container')) {
-    openLightbox(e.target.src);
-  }
-}
-
-function openLightbox(src) {
-  elements.lightboxImg.src = src;
-  elements.lightbox.classList.add('active');
-  document.body.style.overflow = 'hidden'; // Prevent scrolling
-}
-
-function closeLightbox() {
-  elements.lightbox.classList.remove('active');
-  document.body.style.overflow = ''; // Restore scrolling
-  setTimeout(() => {
-    elements.lightboxImg.src = '';
-  }, 300);
 }
 
 // --- UI Helpers ---
@@ -179,11 +134,27 @@ function showSkeleton(container, type = 'text', count = 3) {
 
 // --- API Calls ---
 
+async function fetchJson(url, options) {
+  const response = await fetch(url, options);
+  let payload = null;
+
+  try {
+    payload = await response.json();
+  } catch (error) {
+    payload = null;
+  }
+
+  if (!response.ok) {
+    const detail = payload && typeof payload === 'object' ? payload.detail : null;
+    throw new Error(detail || `Request failed (${response.status})`);
+  }
+
+  return payload;
+}
+
 async function loadMetadata() {
   try {
-    const r = await fetch('/api/metadata');
-    if (!r.ok) throw new Error('Failed to load metadata');
-    const meta = await r.json();
+    const meta = await fetchJson('/api/metadata');
     state.metadata = meta;
 
     // Populate inputs
@@ -199,9 +170,7 @@ async function loadMetadata() {
 
 async function loadSessions() {
   try {
-    const r = await fetch('/api/f1/sessions');
-    if (!r.ok) return;
-    const sessions = await r.json();
+    const sessions = await fetchJson('/api/f1/sessions');
     state.sessions = sessions;
 
     if (sessions.length > 0) {
@@ -209,11 +178,18 @@ async function loadSessions() {
       elements.sessionSelect.innerHTML = options;
       elements.h2hSession.innerHTML = options;
 
+      const selectedSession =
+        state.currentSession && sessions.includes(state.currentSession)
+          ? state.currentSession
+          : sessions[0];
+      elements.sessionSelect.value = selectedSession;
+      elements.h2hSession.value = selectedSession;
+
       // Only load if not already loaded or if current selection is invalid
-      if (!state.currentSession || !sessions.includes(state.currentSession)) {
-        loadSessionAnalysis(sessions[0]);
-        loadDrivers(sessions[0]); // Load drivers for first session
+      if (selectedSession !== state.currentSession) {
+        loadSessionAnalysis(selectedSession);
       }
+      loadDrivers(selectedSession);
     } else {
       elements.sessionSelect.innerHTML = '<option value="">No sessions found</option>';
       elements.h2hSession.innerHTML = '<option value="">No sessions found</option>';
@@ -235,8 +211,7 @@ async function loadDrivers(sessionId) {
   elements.driver2.innerHTML = '<option>Loading...</option>';
 
   try {
-    const r = await fetch(`/api/f1/drivers/${sessionId}`);
-    const drivers = await r.json();
+    const drivers = await fetchJson(`/api/f1/drivers/${sessionId}`);
 
     const options = drivers.map(d => `<option value="${d}">${d}</option>`).join('');
     const defaultOption = '<option value="">Select Driver</option>';
@@ -248,6 +223,116 @@ async function loadDrivers(sessionId) {
     elements.driver1.innerHTML = '<option>Error loading drivers</option>';
     elements.driver2.innerHTML = '<option>Error loading drivers</option>';
   }
+}
+
+async function loadSessionAnalysis(sessionName) {
+  if (!sessionName) return;
+  state.currentSession = sessionName;
+
+  elements.analysisContent.innerHTML = `
+    <div class="grid">
+      <div class="card full-width">
+        <h2>Lap Times Overview</h2>
+        <div id="chart-laptimes" class="chart-container"></div>
+      </div>
+      
+      <div class="card full-width">
+        <h2>Tyre Strategy</h2>
+        <div id="chart-tyres" class="chart-container"></div>
+      </div>
+    </div>
+  `;
+
+  try {
+    // Fetch Data
+    const [lapTimes, tyreUsage] = await Promise.all([
+      fetchJson(`/api/f1/lap-times/${sessionName}`),
+      fetchJson(`/api/f1/tyre-usage/${sessionName}`)
+    ]);
+
+    // Render Lap Times Chart
+    const lapTraces = [];
+    Object.values(lapTimes).forEach(driver => {
+      lapTraces.push({
+        x: driver.laps.map(l => l.lap),
+        y: driver.laps.map(l => l.time),
+        mode: 'lines+markers',
+        name: driver.name,
+        line: { color: driver.color || '#ccc' },
+        marker: { size: 4 }
+      });
+    });
+
+    Plotly.newPlot('chart-laptimes', lapTraces, {
+      paper_bgcolor: 'rgba(0,0,0,0)',
+      plot_bgcolor: 'rgba(0,0,0,0)',
+      font: { color: '#e0e0e0' },
+      xaxis: { title: 'Lap Number', gridcolor: '#333' },
+      yaxis: { title: 'Lap Time (s)', gridcolor: '#333' },
+      margin: { t: 10, b: 40, l: 60, r: 20 },
+      hovermode: 'closest'
+    }, { responsive: true });
+
+    // Render Tyre Usage Chart
+    const tyreTraces = [];
+    Object.values(tyreUsage).forEach(driver => {
+      driver.stints.forEach(stint => {
+        tyreTraces.push({
+          x: [stint.end - stint.start],
+          y: [driver.name],
+          base: [stint.start],
+          orientation: 'h',
+          type: 'bar',
+          name: stint.compound,
+          marker: {
+            color: getTyreColor(stint.compound)
+          },
+          text: stint.compound,
+          textposition: 'auto',
+          hoverinfo: 'text',
+          hovertext: `${driver.name}: ${stint.compound} (Laps ${stint.start}-${stint.end})`
+        });
+      });
+    });
+
+    // Remove duplicate legend entries
+    const uniqueTyreTraces = [];
+    const seenCompounds = new Set();
+    tyreTraces.forEach(t => {
+      if (!seenCompounds.has(t.name)) {
+        seenCompounds.add(t.name);
+        uniqueTyreTraces.push(t);
+      } else {
+        t.showlegend = false;
+        uniqueTyreTraces.push(t);
+      }
+    });
+
+    Plotly.newPlot('chart-tyres', uniqueTyreTraces, {
+      paper_bgcolor: 'rgba(0,0,0,0)',
+      plot_bgcolor: 'rgba(0,0,0,0)',
+      font: { color: '#e0e0e0' },
+      xaxis: { title: 'Lap Number', gridcolor: '#333' },
+      yaxis: { title: 'Driver', gridcolor: '#333', automargin: true },
+      barmode: 'stack',
+      margin: { t: 10, b: 40, l: 120, r: 20 }
+    }, { responsive: true });
+
+  } catch (e) {
+    console.error(e);
+    elements.analysisContent.innerHTML += '<div class="error">Failed to load interactive charts.</div>';
+  }
+}
+
+function getTyreColor(compound) {
+  const colors = {
+    'SOFT': '#ff3333',
+    'MEDIUM': '#ffff33',
+    'HARD': '#e0e0e0',
+    'INTERMEDIATE': '#33cc33',
+    'WET': '#3366ff'
+  };
+  return colors[compound.toUpperCase()] || '#999';
 }
 
 async function runComparison() {
@@ -270,25 +355,104 @@ async function runComparison() {
   elements.h2hContent.innerHTML = '<div class="skeleton" style="height:400px; grid-column: span 2;"></div>';
 
   try {
-    const r = await fetch(`/api/f1/compare/${session}/${d1}/${d2}`);
-    if (!r.ok) throw new Error('Comparison failed');
-    const data = await r.json();
+    const data = await fetchJson(`/api/f1/comparison/${session}/${d1}/${d2}`);
 
     elements.h2hContent.innerHTML = `
       <div class="card full-width" style="grid-column: span 2;">
-        <h2>Head-to-Head: ${d1} vs ${d2}</h2>
-        <div class="chart-container">
-          <img src="${data.head_to_head_url}" alt="Head to Head">
-        </div>
+        <h2>Lap Time Comparison: ${d1} vs ${d2}</h2>
+        <div id="chart-h2h-laps" class="chart-container"></div>
       </div>
       
       <div class="card full-width" style="grid-column: span 2;">
-        <h2>Telemetry Profile</h2>
-        <div class="chart-container">
-          <img src="${data.telemetry_url}" alt="Telemetry">
-        </div>
+        <h2>Telemetry Comparison (Fastest Lap)</h2>
+        <div id="chart-h2h-telemetry" class="chart-container" style="height: 600px;"></div>
       </div>
     `;
+
+    // Render Lap Comparison
+    const lapTraces = [];
+    Object.values(data.lap_times).forEach(driver => {
+      lapTraces.push({
+        x: driver.laps.map(l => l.lap),
+        y: driver.laps.map(l => l.time),
+        mode: 'lines+markers',
+        name: driver.name,
+        line: { color: driver.color || '#ccc' }
+      });
+    });
+
+    Plotly.newPlot('chart-h2h-laps', lapTraces, {
+      paper_bgcolor: 'rgba(0,0,0,0)',
+      plot_bgcolor: 'rgba(0,0,0,0)',
+      font: { color: '#e0e0e0' },
+      xaxis: { title: 'Lap Number', gridcolor: '#333' },
+      yaxis: { title: 'Lap Time (s)', gridcolor: '#333' },
+      margin: { t: 10, b: 40, l: 60, r: 20 }
+    }, { responsive: true });
+
+    // Render Telemetry Comparison
+    const telTraces = [];
+    const drivers = [d1, d2];
+
+    // Speed Subplot
+    drivers.forEach(d => {
+      const t = data.telemetry[d];
+      telTraces.push({
+        x: t.data.map(p => p.distance),
+        y: t.data.map(p => p.speed),
+        name: `${d} Speed`,
+        xaxis: 'x',
+        yaxis: 'y',
+        type: 'scatter',
+        line: { width: 2 }
+      });
+    });
+
+    // Throttle Subplot
+    drivers.forEach(d => {
+      const t = data.telemetry[d];
+      telTraces.push({
+        x: t.data.map(p => p.distance),
+        y: t.data.map(p => p.throttle),
+        name: `${d} Throttle`,
+        xaxis: 'x',
+        yaxis: 'y2',
+        type: 'scatter',
+        line: { width: 2 }
+      });
+    });
+
+    // Brake Subplot
+    drivers.forEach(d => {
+      const t = data.telemetry[d];
+      telTraces.push({
+        x: t.data.map(p => p.distance),
+        y: t.data.map(p => p.brake ? 100 : 0), // Boolean to 0-100
+        name: `${d} Brake`,
+        xaxis: 'x',
+        yaxis: 'y3',
+        type: 'scatter',
+        fill: 'tozeroy',
+        line: { width: 1 }
+      });
+    });
+
+    const layout = {
+      grid: { rows: 3, columns: 1, pattern: 'independent' },
+      paper_bgcolor: 'rgba(0,0,0,0)',
+      plot_bgcolor: 'rgba(0,0,0,0)',
+      font: { color: '#e0e0e0' },
+      xaxis: { title: 'Distance (m)', gridcolor: '#333' },
+      yaxis: { title: 'Speed (km/h)', gridcolor: '#333' },
+      yaxis2: { title: 'Throttle (%)', gridcolor: '#333' },
+      yaxis3: { title: 'Brake', gridcolor: '#333' },
+      height: 600,
+      margin: { t: 30, b: 50, l: 60, r: 20 },
+      showlegend: true
+    };
+
+    Plotly.newPlot('chart-h2h-telemetry', telTraces, layout, { responsive: true });
+
   } catch (e) {
     console.error(e);
     elements.h2hContent.innerHTML = '<div class="empty-state" style="grid-column: span 2;">Comparison failed. Try different drivers.</div>';
@@ -305,39 +469,36 @@ async function loadSeasonAnalysis() {
   elements.seasonContent.innerHTML = '<div class="skeleton" style="height:400px; grid-column: span 2;"></div>';
 
   try {
-    const r = await fetch('/api/f1/season-analysis');
-    if (!r.ok) throw new Error('Season analysis failed');
-    const data = await r.json();
+    const data = await fetchJson('/api/f1/season-standings-data');
 
     elements.seasonContent.innerHTML = `
       <div class="card full-width" style="grid-column: span 2;">
-        <h2>Driver Standings</h2>
-        <div class="chart-container">
-          <img src="${data.driver_standings}" alt="Driver Standings">
-        </div>
-      </div>
-      
-      <div class="card full-width" style="grid-column: span 2;">
-        <h2>Constructor Standings</h2>
-        <div class="chart-container">
-          <img src="${data.constructor_standings}" alt="Constructor Standings">
-        </div>
-      </div>
-      
-      <div class="card">
-        <h2>Positions Gained</h2>
-        <div class="chart-container">
-          <img src="${data.positions_gained}" alt="Positions Gained">
-        </div>
-      </div>
-      
-      <div class="card">
-        <h2>Reliability</h2>
-        <div class="chart-container">
-          <img src="${data.reliability}" alt="Reliability">
-        </div>
+        <h2>Driver Championship Progression</h2>
+        <div id="chart-season-standings" class="chart-container"></div>
       </div>
     `;
+
+    const traces = [];
+    Object.values(data).forEach(driver => {
+      traces.push({
+        x: driver.rounds,
+        y: driver.cumulative_points,
+        mode: 'lines+markers',
+        name: driver.name,
+        line: { color: driver.color || '#ccc' }
+      });
+    });
+
+    Plotly.newPlot('chart-season-standings', traces, {
+      paper_bgcolor: 'rgba(0,0,0,0)',
+      plot_bgcolor: 'rgba(0,0,0,0)',
+      font: { color: '#e0e0e0' },
+      xaxis: { title: 'Round', gridcolor: '#333' },
+      yaxis: { title: 'Points', gridcolor: '#333' },
+      margin: { t: 10, b: 40, l: 60, r: 20 },
+      hovermode: 'x unified'
+    }, { responsive: true });
+
   } catch (e) {
     console.error(e);
     elements.seasonContent.innerHTML = '<div class="empty-state" style="grid-column: span 2;">Season analysis failed. Ensure you have synced data.</div>';
@@ -350,8 +511,7 @@ async function loadSeasonAnalysis() {
 async function loadStandings() {
   showSkeleton(elements.standingsEl, 'post', 5); // Reuse post skeleton for standings rows
   try {
-    const r = await fetch('/api/f1/standings');
-    const data = await r.json();
+    const data = await fetchJson('/api/f1/standings');
     renderStandings(data);
   } catch (e) {
     elements.standingsEl.innerHTML = '<div class="muted">Failed to load standings.</div>';
@@ -380,8 +540,7 @@ async function refreshTrends() {
       params.append('filter_name', elements.filterName.value);
     }
 
-    const r = await fetch(`/api/reddit/top-topic?${params}`);
-    const data = await r.json();
+    const data = await fetchJson(`/api/reddit/top-topic?${params}`);
 
     renderTrends(data);
 
@@ -404,8 +563,7 @@ async function refreshTrends() {
 async function loadNews(topic) {
   showSkeleton(elements.newsEl, 'news', 4);
   try {
-    const r = await fetch(`/api/news?topic=${encodeURIComponent(topic)}`);
-    const data = await r.json();
+    const data = await fetchJson(`/api/news?topic=${encodeURIComponent(topic)}`);
 
     const list = (data.items || []).map(item => `
       <li>
@@ -499,52 +657,6 @@ function renderTrends(data) {
     </li>
   `).join('');
   elements.postsEl.innerHTML = `<ul>${postsHtml}</ul>`;
-}
-
-function loadSessionAnalysis(sessionName) {
-  if (!sessionName) return;
-  state.currentSession = sessionName;
-
-  const baseUrl = `/data/${sessionName}/analysis`;
-
-  elements.analysisContent.innerHTML = `
-    <div class="grid">
-      <div class="card full-width">
-        <h2>Position Changes (Top 10)</h2>
-        <div class="chart-container">
-          <img src="${baseUrl}/position_changes.png" onerror="this.parentElement.innerHTML='<div class=\'muted\'>Chart not available</div>'" alt="Position Changes">
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>Fastest Laps</h2>
-        <div class="chart-container">
-          <img src="${baseUrl}/fastest_laps.png" onerror="this.parentElement.innerHTML='<div class=\'muted\'>Chart not available</div>'" alt="Fastest Laps">
-        </div>
-      </div>
-      
-      <div class="card">
-        <h2>Lap Time Consistency</h2>
-        <div class="chart-container">
-          <img src="${baseUrl}/lap_time_distribution.png" onerror="this.parentElement.innerHTML='<div class=\'muted\'>Chart not available</div>'" alt="Lap Time Distribution">
-        </div>
-      </div>
-      
-      <div class="card">
-        <h2>Tyre Usage</h2>
-        <div class="chart-container">
-          <img src="${baseUrl}/tyre_usage.png" onerror="this.parentElement.innerHTML='<div class=\'muted\'>Chart not available</div>'" alt="Tyre Usage">
-        </div>
-      </div>
-      
-      <div class="card">
-        <h2>DRS Top Speeds</h2>
-        <div class="chart-container">
-          <img src="${baseUrl}/drs_top_speed.png" onerror="this.parentElement.innerHTML='<div class=\'muted\'>Chart not available</div>'" alt="DRS Speeds">
-        </div>
-      </div>
-    </div>
-  `;
 }
 
 function formatSessionName(name) {
